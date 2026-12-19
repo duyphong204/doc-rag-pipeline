@@ -106,6 +106,94 @@ def upload_single_file(
     }
 
 
+def get_or_create_store(
+    client: genai.Client,
+    display_name: str = STORE_DISPLAY_NAME,
+    preferred_store_name: str | None = None,
+) -> str:
+    """Return an existing Gemini File Search Store name or create a new one."""
+    if preferred_store_name:
+        try:
+            existing = client.file_search_stores.get(name=preferred_store_name)
+            if existing and getattr(existing, "name", None):
+                logger.info("Reusing store from manifest: %s", existing.name)
+                return existing.name
+        except Exception:
+            logger.info("Preferred store %s not found; searching by display_name.", preferred_store_name)
+
+    for store in client.file_search_stores.list():
+        if getattr(store, "display_name", None) == display_name and getattr(store, "name", None):
+            logger.info("Reusing existing store '%s': %s", display_name, store.name)
+            return store.name
+
+    logger.info("Creating Gemini File Search Store '%s'...", display_name)
+    created = client.file_search_stores.create(config={"display_name": display_name})
+    logger.info("Created store: %s", created.name)
+    return created.name
+
+
+def list_store_documents(client: genai.Client, store_name: str) -> dict[str, str]:
+    """Return a mapping of {display_name: document_resource_name} from the remote store."""
+    remote_docs: dict[str, str] = {}
+    for doc in client.file_search_stores.documents.list(parent=store_name):
+        disp = getattr(doc, "display_name", None)
+        name = getattr(doc, "name", None)
+        if disp and name:
+            remote_docs[disp] = name
+    return remote_docs
+
+
+def delete_store_document(client: genai.Client, doc_name: str) -> None:
+    """Delete a document (and its chunks) from the Gemini File Search Store."""
+    try:
+        client.file_search_stores.documents.delete(
+            name=doc_name,
+            config={"force": True},
+        )
+    except Exception as exc:
+        logger.warning("Could not delete remote document %s: %s", doc_name, exc)
+
+
+def sync_files_to_store(
+    client: genai.Client,
+    store_name: str,
+    files_to_upload: list[Path],
+    remote_docs: dict[str, str] | None = None,
+    max_workers: int = 8,
+) -> tuple[list[dict[str, Any]], list[dict[str, str]]]:
+    """Delete stale remote copies for updated files and upload changed files."""
+    if not files_to_upload:
+        return [], []
+
+    remote_docs = remote_docs or {}
+    for path in files_to_upload:
+        existing_doc_name = remote_docs.get(path.stem)
+        if existing_doc_name:
+            logger.info("Removing outdated remote document for %s", path.stem)
+            delete_store_document(client, existing_doc_name)
+
+    uploaded: list[dict[str, Any]] = []
+    failed: list[dict[str, str]] = []
+
+    with ThreadPoolExecutor(max_workers=max_workers) as executor:
+        futures = {
+            executor.submit(upload_single_file, client, store_name, path): path
+            for path in files_to_upload
+        }
+        for idx, future in enumerate(as_completed(futures), start=1):
+            path = futures[future]
+            try:
+                record = future.result()
+                uploaded.append(record)
+                if idx % 20 == 0 or idx == len(files_to_upload):
+                    logger.info("Upload progress: %d/%d", idx, len(files_to_upload))
+            except Exception as exc:
+                logger.error("Failed to upload %s: %s", path.name, exc)
+                failed.append({"file": path.name, "error": str(exc)})
+
+    return uploaded, failed
+
+
 def upload_all_markdown(
     output_dir: Path = OUTPUT_DIR,
     manifest_path: Path = MANIFEST_PATH,
